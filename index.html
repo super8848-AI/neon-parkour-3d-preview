@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>霓虹跑酷 3D</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { overflow:hidden; background:#0a0a2e; font-family:'Segoe UI',Arial,sans-serif; }
+  canvas { display:block; }
+  .ui { position:fixed; color:#fff; text-shadow:0 0 10px #ff2d95; z-index:10; user-select:none; pointer-events:none; }
+  #score { top:18px; left:20px; font-size:26px; }
+  #coinUi { top:54px; left:20px; font-size:20px; color:#ffd700; text-shadow:0 0 10px #ffd700; }
+  #speedUi { top:18px; right:20px; font-size:18px; color:#0ff; text-shadow:0 0 10px #0ff; }
+  .panel { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:20; background:rgba(10,10,46,.78); color:#fff; text-align:center; }
+  .panel h1 { font-size:52px; color:#ff2d95; text-shadow:0 0 25px #ff2d95; margin-bottom:18px; letter-spacing:4px; }
+  .panel p { font-size:17px; margin:6px; color:#aab; }
+  .panel .best { color:#ffd700; text-shadow:0 0 10px #ffd700; }
+  .panel button { margin-top:26px; padding:14px 44px; font-size:20px; cursor:pointer; background:transparent; color:#0ff; border:2px solid #0ff; border-radius:10px; text-shadow:0 0 10px #0ff; box-shadow:0 0 18px rgba(0,255,255,.35); transition:.2s; }
+  .panel button:hover { background:rgba(0,255,255,.15); transform:scale(1.05); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="score" class="ui">分数: 0</div>
+<div id="coinUi" class="ui">金币: 0</div>
+<div id="speedUi" class="ui">速度: 1.0x</div>
+
+<div id="startPanel" class="panel">
+  <h1>霓虹跑酷</h1>
+  <p>← → 或 A / D ：左右变道</p>
+  <p>空格 / ↑ / W ：跳跃（粉色矮障碍可以跳过，紫色高墙必须躲开）</p>
+  <p>手机：点屏幕左/右两侧变道，点中间跳跃</p>
+  <p class="best" id="bestStart"></p>
+  <button id="startBtn">开始游戏</button>
+</div>
+
+<div id="overPanel" class="panel hidden">
+  <h1>游戏结束</h1>
+  <p id="finalScore">分数: 0</p>
+  <p id="finalCoins">金币: 0</p>
+  <p class="best" id="bestOver"></p>
+  <button id="retryBtn">再来一次</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---------- 场景 ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0a2e);
+scene.fog = new THREE.Fog(0x0a0a2e, 15, 70);
+
+const camera = new THREE.PerspectiveCamera(72, innerWidth/innerHeight, 0.1, 200);
+camera.position.set(0, 3.4, 6.5);
+camera.lookAt(0, 1.2, -6);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- 灯光 ----------
+scene.add(new THREE.AmbientLight(0x8888ff, 0.55));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.7);
+dirLight.position.set(5, 12, 6);
+dirLight.castShadow = true;
+dirLight.shadow.camera.left = -12;
+dirLight.shadow.camera.right = 12;
+dirLight.shadow.camera.top = 12;
+dirLight.shadow.camera.bottom = -12;
+dirLight.shadow.mapSize.set(1024, 1024);
+scene.add(dirLight);
+const pinkLight = new THREE.PointLight(0xff2d95, 1.1, 40);
+pinkLight.position.set(0, 5, -10);
+scene.add(pinkLight);
+
+// ---------- 地面（滚动霓虹网格）----------
+function makeGridTexture(){
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#0d0d33';
+  g.fillRect(0,0,128,128);
+  g.strokeStyle = '#ff2d95';
+  g.lineWidth = 3;
+  g.strokeRect(0,0,128,128);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(8, 50);
+  return t;
+}
+const groundTex = makeGridTexture();
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(24, 160),
+  new THREE.MeshStandardMaterial({map: groundTex, roughness: 0.85})
+);
+ground.rotation.x = -Math.PI/2;
+ground.position.z = -60;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ---------- 背景：合成波太阳 & 星星 ----------
+const sun = new THREE.Mesh(
+  new THREE.CircleGeometry(9, 40),
+  new THREE.MeshBasicMaterial({color: 0xff2d95, fog: false})
+);
+sun.position.set(0, 7, -95);
+scene.add(sun);
+
+const starGeo = new THREE.BufferGeometry();
+const starPos = [];
+for (let i=0;i<300;i++) starPos.push((Math.random()-0.5)*220, Math.random()*70+4, -Math.random()*160+10);
+starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({color:0xffffff, size:0.35, fog:false})));
+
+// ---------- 玩家 ----------
+const player = new THREE.Group();
+const body = new THREE.Mesh(
+  new THREE.BoxGeometry(0.8, 0.8, 0.8),
+  new THREE.MeshStandardMaterial({color:0x00ffff, emissive:0x009999, roughness:0.3, metalness:0.6})
+);
+body.castShadow = true;
+player.add(body);
+const visor = new THREE.Mesh(
+  new THREE.BoxGeometry(0.5, 0.16, 0.1),
+  new THREE.MeshBasicMaterial({color:0xff2d95})
+);
+visor.position.set(0, 0.12, 0.41);
+player.add(visor);
+const playerLight = new THREE.PointLight(0x00ffff, 1.0, 8);
+playerLight.position.y = 0.5;
+player.add(playerLight);
+player.position.y = 0.4;
+scene.add(player);
+
+// ---------- 材质 ----------
+const obsMatLow  = new THREE.MeshStandardMaterial({color:0xff2d95, emissive:0x991133, roughness:0.4});
+const obsMatHigh = new THREE.MeshStandardMaterial({color:0x8a2be2, emissive:0x3a0a80, roughness:0.4});
+const coinMat = new THREE.MeshStandardMaterial({color:0xffd700, emissive:0xaa8800, metalness:0.9, roughness:0.2});
+
+// ---------- 游戏变量 ----------
+const laneX = [-2.2, 0, 2.2];
+const obstacles = [];
+const coinsArr = [];
+let state = 'start';
+let score = 0, coinCount = 0, speed = 14;
+let targetLane = 0, vy = 0, onGround = true;
+let spawnT = 0, coinT = 2;
+const GRAVITY = -30, JUMP_V = 11;
+let best = 0;
+try { best = +(localStorage.getItem('neonBest') || 0); } catch(e){}
+
+const scoreEl = document.getElementById('score');
+const coinEl = document.getElementById('coinUi');
+const speedEl = document.getElementById('speedUi');
+const startPanel = document.getElementById('startPanel');
+const overPanel = document.getElementById('overPanel');
+document.getElementById('bestStart').textContent = best ? '最高分: ' + best : '';
+
+// ---------- 音效 ----------
+let audioCtx = null;
+function sfx(f1, f2, dur){
+  try{
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.connect(g); g.connect(audioCtx.destination);
+    o.frequency.setValueAtTime(f1, audioCtx.currentTime);
+    o.frequency.exponentialRampToValueAtTime(Math.max(f2,1), audioCtx.currentTime + dur);
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  }catch(e){}
+}
+
+// ---------- 生成障碍和金币 ----------
+function spawnObstacles(){
+  const lanes = [-1,0,1].sort(() => Math.random()-0.5);
+  const count = Math.random() < 0.5 ? 1 : 2;   // 至少留一条活路
+  for (let i=0;i<count;i++){
+    const tall = Math.random() < 0.35;
+    const h = tall ? 3 : 0.9;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1.8, h, 0.8), tall ? obsMatHigh : obsMatLow);
+    m.position.set(laneX[lanes[i]+1], h/2, -80);
+    m.castShadow = true;
+    scene.add(m);
+    obstacles.push({mesh:m, h:h});
+  }
+}
+function spawnCoins(){
+  const ln = Math.floor(Math.random()*3) - 1;
+  for (let i=0;i<4;i++){
+    const c = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.12, 8, 18), coinMat);
+    c.position.set(laneX[ln+1], 0.7, -80 - i*2.2);
+    scene.add(c);
+    coinsArr.push(c);
+  }
+}
+
+// ---------- 操作 ----------
+function move(d){ if(state==='playing') targetLane = Math.max(-1, Math.min(1, targetLane + d)); }
+function jump(){
+  if (state==='playing' && onGround){ vy = JUMP_V; onGround = false; sfx(300, 650, 0.15); }
+}
+addEventListener('keydown', e => {
+  if (e.code==='ArrowLeft' || e.code==='KeyA') move(-1);
+  else if (e.code==='ArrowRight' || e.code==='KeyD') move(1);
+  else if (e.code==='Space' || e.code==='ArrowUp' || e.code==='KeyW'){ e.preventDefault(); jump(); }
+  else if (e.code==='Enter' && state!=='playing') startGame();
+});
+addEventListener('touchstart', e => {
+  if (state!=='playing') return;
+  const x = e.touches[0].clientX;
+  if (x < innerWidth*0.35) move(-1);
+  else if (x > innerWidth*0.65) move(1);
+  else jump();
+}, {passive:true});
+
+// ---------- 开始 / 结束 ----------
+function startGame(){
+  if (document.activeElement) document.activeElement.blur();
+  state = 'playing';
+  score = 0; coinCount = 0; speed = 14;
+  targetLane = 0; vy = 0; onGround = true;
+  spawnT = 0.8; coinT = 2;
+  player.position.set(0, 0.4, 0);
+  player.rotation.set(0,0,0);
+  body.rotation.set(0,0,0);
+  for (const o of obstacles) scene.remove(o.mesh);
+  for (const c of coinsArr) scene.remove(c);
+  obstacles.length = 0; coinsArr.length = 0;
+  startPanel.classList.add('hidden');
+  overPanel.classList.add('hidden');
+}
+function gameOver(){
+  state = 'over';
+  sfx(220, 40, 0.5);
+  const s = Math.floor(score);
+  if (s > best){ best = s; try{ localStorage.setItem('neonBest', best); }catch(e){} }
+  document.getElementById('finalScore').textContent = '分数: ' + s;
+  document.getElementById('finalCoins').textContent = '金币: ' + coinCount;
+  document.getElementById('bestOver').textContent = '最高分: ' + best;
+  overPanel.classList.remove('hidden');
+}
+document.getElementById('startBtn').onclick = startGame;
+document.getElementById('retryBtn').onclick = startGame;
+
+// ---------- 主循环 ----------
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (state === 'playing'){
+    speed += dt * 0.25;                 // 越跑越快
+    score += dt * speed;
+    groundTex.offset.y += speed * dt / 3.2;
+
+    // 平滑变道 + 倾斜
+    const tx = laneX[targetLane+1];
+    player.position.x += (tx - player.position.x) * Math.min(1, dt*12);
+    player.rotation.z = (tx - player.position.x) * -0.25;
+
+    // 跳跃物理
+    vy += GRAVITY * dt;
+    player.position.y += vy * dt;
+    if (player.position.y <= 0.4){ player.position.y = 0.4; vy = 0; onGround = true; }
+    body.rotation.x = onGround ? 0 : -vy * 0.04;
+
+    // 生成
+    spawnT -= dt;
+    if (spawnT <= 0){
+      spawnObstacles();
+      spawnT = Math.max(0.55, 1.3 - speed*0.02) * (0.8 + Math.random()*0.5);
+    }
+    coinT -= dt;
+    if (coinT <= 0){ spawnCoins(); coinT = 2.5 + Math.random()*2.5; }
+
+    // 障碍移动 + 碰撞检测
+    for (let i=obstacles.length-1; i>=0; i--){
+      const o = obstacles[i];
+      o.mesh.position.z += speed * dt;
+      if (o.mesh.position.z > 8){ scene.remove(o.mesh); obstacles.splice(i,1); continue; }
+      if (Math.abs(o.mesh.position.z) < 0.75 &&
+          Math.abs(o.mesh.position.x - player.position.x) < 1.1 &&
+          player.position.y - 0.4 < o.h - 0.15){
+        gameOver();
+        break;
+      }
+    }
+
+    // 金币移动 + 拾取
+    for (let i=coinsArr.length-1; i>=0; i--){
+      const c = coinsArr[i];
+      c.position.z += speed * dt;
+      c.rotation.y += dt * 4;
+      if (c.position.z > 8){ scene.remove(c); coinsArr.splice(i,1); continue; }
+      if (Math.abs(c.position.z) < 0.9 &&
+          Math.abs(c.position.x - player.position.x) < 1.0 &&
+          player.position.y < 1.8){
+        scene.remove(c); coinsArr.splice(i,1);
+        coinCount++; score += 15;
+        sfx(800, 1500, 0.12);
+      }
+    }
+
+    scoreEl.textContent = '分数: ' + Math.floor(score);
+    coinEl.textContent = '金币: ' + coinCount;
+    speedEl.textContent = '速度: ' + (speed/14).toFixed(1) + 'x';
+  } else {
+    // 菜单界面的待机动画
+    body.rotation.y += dt * 1.5;
+    groundTex.offset.y += dt * 0.25;
+  }
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
